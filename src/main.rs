@@ -2,6 +2,8 @@
 
 mod apps;
 mod custom;
+mod drivers;
+mod drivers_tab;
 mod files;
 mod install;
 mod net;
@@ -24,6 +26,9 @@ const LINE: Color32 = Color32::from_rgb(0xe2, 0xe2, 0xe2);
 #[derive(Clone, Copy, PartialEq)]
 enum Phase { Pick, Run, End }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab { Programs, Drivers }
+
 struct Shared { status: Vec<Status>, running: bool }
 
 /// What the user has typed in the "Add a program" dialog.
@@ -31,6 +36,8 @@ struct Shared { status: Vec<Status>, running: bool }
 struct Form { name: String, source: String, args: String, error: String }
 
 struct Window {
+    tab: Tab,
+    drivers: drivers_tab::Tab,
     shared: Arc<Mutex<Shared>>,
     phase: Phase,
     picked: Vec<bool>,
@@ -54,6 +61,9 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--check") {
         std::process::exit(check(&args[1..]));
+    }
+    if args.first().is_some_and(|a| a == "--drivers") {
+        std::process::exit(list_drivers());
     }
     install::clean_stale();
     let options = eframe::NativeOptions {
@@ -86,11 +96,26 @@ fn check(ids: &[String]) -> i32 {
     bad.get()
 }
 
+/// `--drivers`: shows what Windows Update offers for this PC, but installs nothing.
+fn list_drivers() -> i32 {
+    match drivers::scan() {
+        Ok(r) => {
+            println!("{}\n{}", r.pc, r.windows);
+            for d in &r.drivers { println!("{}: {} ({})", if d.missing { "MISSING" } else { "UPDATE" }, d.name, d.note); }
+            for u in &r.unknown { println!("NOT FOUND: {} ({})", u.name, u.hardware); }
+            0
+        }
+        Err(e) => { println!("Failed: {e}"); 1 }
+    }
+}
+
 impl Window {
     fn new(cc: &eframe::CreationContext) -> Self {
         cc.egui_ctx.set_theme(Theme::Light);
         fonts(&cc.egui_ctx);
         let mut w = Window {
+            tab: Tab::Programs,
+            drivers: drivers_tab::Tab::new(),
             shared: Arc::new(Mutex::new(Shared { status: Vec::new(), running: false })),
             phase: Phase::Pick,
             picked: Vec::new(),
@@ -135,6 +160,11 @@ impl Window {
     #[cfg(feature = "demo")]
     fn demo(&mut self) {
         let Some(stage) = std::env::args().skip_while(|a| a != "--demo").nth(1) else { return };
+        if stage.starts_with("drivers") {
+            self.tab = Tab::Drivers;
+            self.drivers.demo(&stage);
+            return;
+        }
         self.custom.clear();
         self.resize();
         self.installed = APPS.iter().map(|a| a.id == "chrome").collect();
@@ -213,7 +243,13 @@ impl eframe::App for Window {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let (status, running) = { let s = self.shared.lock().unwrap(); (s.status.clone(), s.running) };
         if self.phase == Phase::Run && !running { self.phase = Phase::End; }
-        CentralPanel::default().frame(Frame::NONE.fill(BG)).show(ctx, |ui| self.draw(ui, &status));
+        CentralPanel::default().frame(Frame::NONE.fill(BG)).show(ctx, |ui| {
+            self.tabs(ui);
+            match self.tab {
+                Tab::Programs => self.draw(ui, &status),
+                Tab::Drivers => self.drivers.draw(ui, running),
+            }
+        });
         self.picked_file();
         self.add_dialog(ctx);
         self.ask_dialog(ctx, &status);
@@ -221,11 +257,26 @@ impl eframe::App for Window {
 }
 
 impl Window {
+    fn tabs(&mut self, ui: &mut Ui) {
+        let p = ui.painter().clone();
+        let mut x = ui.max_rect().left() + 20.0;
+        for (tab, name) in [(Tab::Programs, "Programs"), (Tab::Drivers, "Drivers")] {
+            let on = self.tab == tab;
+            let g = p.layout_no_wrap(name.into(), semi(22.0), if on { INK } else { MUTED });
+            let rect = Rect::from_min_size(pos2(x, ui.max_rect().top() + 10.0), g.size() + vec2(0.0, 8.0));
+            let r = ui.interact(rect, Id::new(name), Sense::click());
+            r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, name));
+            p.galley_with_override_text_color(rect.min, g, if on || r.hovered() { INK } else { MUTED });
+            if on { p.rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 3.0), rect.max), 1.5, BLUE); }
+            focus_ring(&p, &r, rect.expand2(vec2(5.0, 1.0)));
+            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() { self.tab = tab; }
+            x = rect.right() + 24.0;
+        }
+    }
+
     fn draw(&mut self, ui: &mut Ui, status: &[Status]) {
         let full = ui.max_rect();
         let p = ui.painter().clone();
-        p.text(full.min + vec2(20.0, 12.0), Align2::LEFT_TOP, "Choose programs", semi(26.0), INK);
-
         let list = Rect::from_min_max(full.min + vec2(16.0, 58.0), full.max - vec2(16.0, 112.0));
         p.rect(list, 8.0, Color32::WHITE, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
         // Rows are sized so that the last visible one is cut in half, showing that the list scrolls.
@@ -263,7 +314,9 @@ impl Window {
         let failed: Vec<usize> = picked.iter().copied().filter(|&i| matches!(status[i], Status::Fail(..))).collect();
         let (n, ok) = (picked.len(), picked.iter().filter(|&&i| status[i] == Status::Done).count());
         let retry = self.phase == Phase::End && !failed.is_empty();
+        let blocked = self.drivers.running();
         let summary = match self.phase {
+            Phase::Pick if blocked => "Wait until the drivers are installed.".into(),
             Phase::Pick if !self.notice.is_empty() => self.notice.clone(),
             Phase::Pick if n == 0 => "Nothing selected".into(),
             Phase::Pick => format!("Selected: {n}"),
@@ -289,19 +342,12 @@ impl Window {
             Phase::End if retry => "Retry",
             Phase::End => "Done",
         };
-        let on = self.phase == Phase::End || (self.phase == Phase::Pick && n > 0);
-        let rect = Rect::from_min_size(pos2(full.left() + 16.0, full.bottom() - 62.0), vec2(full.width() - 32.0, 44.0));
-        let r = ui.interact(rect, Id::new("go"), if on { Sense::click() } else { Sense::hover() });
-        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, label));
-        let (fill, ink) = match (on, r.hovered()) {
-            (false, _) => (Color32::from_rgb(0xd6, 0xd6, 0xd6), Color32::from_rgb(0x5a, 0x5a, 0x5a)),
-            (true, true) => (Color32::from_rgb(0x1a, 0x6f, 0xc0), Color32::WHITE),
-            (true, false) => (BLUE, Color32::WHITE),
+        let on = match self.phase {
+            Phase::Pick => n > 0 && !blocked,
+            Phase::Run => false,
+            Phase::End => !(retry && blocked),
         };
-        p.rect_filled(rect, 6.0, fill);
-        p.text(rect.center(), Align2::CENTER_CENTER, label, semi(15.0), ink);
-        focus_ring(&p, &r, rect.expand(2.0));
-        if on && r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        if action(ui, label, on) {
             match self.phase {
                 Phase::Pick => self.start(picked, ui.ctx()),
                 _ if retry => self.start(failed, ui.ctx()),
@@ -319,79 +365,18 @@ impl Window {
         };
         let removable = own.is_some() && self.phase == Phase::Pick;
         let locked = self.phase != Phase::Pick || self.installed[i];
-        let r = ui.interact(row, key, if locked { Sense::hover() } else { Sense::click() });
+        let r = paint_row(ui, row, key, RowView {
+            icon: id, name: &name, note, idle: if self.installed[i] { "Already installed" } else { "" },
+            status, on: self.picked[i], locked, checkbox: true, ends: (i == 0, i + 1 == self.picked.len()),
+            margin: if removable { 44.0 } else { 14.0 },
+        });
         if r.clicked() {
             self.picked[i] = !self.picked[i];
             self.notice.clear();
         }
-        let on = self.picked[i];
-        r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !locked, on, &name));
-
-        let p = ui.painter().clone();
-        let bg = match status {
-            Status::Fail(..) => Color32::from_rgb(0xfd, 0xec, 0xeb),
-            _ if on => Color32::from_rgb(0xee, 0xf5, 0xfc),
-            _ if !locked && r.hovered() => Color32::from_rgb(0xf7, 0xf7, 0xf7),
-            _ => Color32::WHITE,
-        };
-        let c = |yes: bool| if yes { 7 } else { 0 };
-        let (top, bottom) = (c(i == 0), c(i + 1 == self.picked.len()));
-        p.rect_filled(row, CornerRadius { nw: top, ne: top, sw: bottom, se: bottom }, bg);
-        if bottom == 0 {
-            p.hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0_f32, Color32::from_rgb(0xee, 0xee, 0xee)));
-        }
-
-        let box_ = Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), vec2(20.0, 20.0));
-        if on {
-            p.rect_filled(box_, 4.0, if locked { Color32::from_rgb(0x9a, 0x9a, 0x9a) } else { BLUE });
-            let o = box_.min;
-            p.line(vec![o + vec2(5.0, 10.5), o + vec2(8.7, 14.0), o + vec2(15.0, 6.8)], Stroke::new(1.8_f32, Color32::WHITE));
-        } else {
-            let line = if locked { Color32::from_rgb(0xc4, 0xc4, 0xc4) } else { Color32::from_rgb(0x76, 0x76, 0x76) };
-            p.rect(box_, 4.0, Color32::WHITE, Stroke::new(1.0_f32, line), StrokeKind::Inside);
-        }
-        apps::icon(&p, id, pos2(row.left() + 46.0, row.center().y - 12.0));
-
-        let (text, ink) = match status {
-            Status::Idle if self.installed[i] => ("Already installed".to_string(), MUTED),
-            Status::Idle => (String::new(), MUTED),
-            Status::Wait => ("Waiting".into(), MUTED),
-            Status::Load(Some(n)) => (format!("Downloading {n}%"), BLUE),
-            Status::Load(None) => ("Downloading…".into(), BLUE),
-            Status::Check => ("Checking signature".into(), BLUE),
-            Status::Ask(_) => ("Confirm publisher".into(), BLUE),
-            Status::Install => ("Installing…".into(), BLUE),
-            Status::Done => ("Done".into(), INK),
-            Status::Fail(short, _) => (short.to_string(), RED),
-        };
-        let font = if matches!(status, Status::Done | Status::Fail(..)) { semi(13.0) } else { FontId::proportional(13.0) };
-        // A long note gives way to the status.
-        let note = if text.is_empty() { note } else { note.split(',').next().unwrap_or_default().to_string() };
-        let x = row.left() + 82.0;
-        let right = row.right() - if removable { 44.0 } else { 14.0 };
-        let left = p.text(pos2(right, row.center().y), Align2::RIGHT_CENTER, text, font, ink).left();
-        for (y, text, size, color) in [(-9.0, name.clone(), 15.0, INK), (10.0, note, 12.0, MUTED)] {
-            let mut job = text::LayoutJob::simple_singleline(text, FontId::proportional(size), color);
-            job.wrap = text::TextWrapping::truncate_at_width(left - 10.0 - x);
-            let g = ui.fonts(|f| f.layout_job(job));
-            p.galley(pos2(x, row.center().y + y - g.size().y / 2.0), g, color);
-        }
-        let bar = match status {
-            Status::Load(n) => n.unwrap_or(0) as f32 / 100.0,
-            Status::Check | Status::Ask(_) | Status::Install => 1.0,
-            _ => 0.0,
-        };
-        if bar > 0.0 {
-            p.rect_filled(Rect::from_min_size(pos2(row.left(), row.bottom() - 3.0), vec2(row.width() * bar, 3.0)), 0.0, BLUE);
-        }
-        focus_ring(&p, &r, row.shrink(1.0));
-        if let Status::Fail(_, detail) = status {
-            r.on_hover_text(detail);
-        } else if !locked {
-            r.on_hover_cursor(CursorIcon::PointingHand);
-        }
 
         if !removable { return false; }
+        let p = ui.painter().clone();
         let cross = Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(28.0, 28.0));
         let r = ui.interact(cross, key.with("remove"), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Remove {name}")));
@@ -535,6 +520,113 @@ impl Window {
         if let Some(tx) = &self.answer { let _ = tx.send(yes); }
         ctx.request_repaint();
     }
+}
+
+/// What a row of either list shows.
+struct RowView<'a> {
+    icon: &'a str,
+    name: &'a str,
+    note: String,
+    /// Text on the right before anything happens.
+    idle: &'a str,
+    status: &'a Status,
+    on: bool,
+    locked: bool,
+    checkbox: bool,
+    /// Whether this is the first and the last row.
+    ends: (bool, bool),
+    /// Space to the right of the status.
+    margin: f32,
+}
+
+fn paint_row(ui: &mut Ui, row: Rect, key: Id, v: RowView) -> Response {
+    let (status, on, locked) = (v.status, v.on, v.locked);
+    let r = ui.interact(row, key, if locked { Sense::hover() } else { Sense::click() });
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !locked, on, v.name));
+
+    let p = ui.painter().clone();
+    let bg = match status {
+        Status::Fail(..) => Color32::from_rgb(0xfd, 0xec, 0xeb),
+        _ if on => Color32::from_rgb(0xee, 0xf5, 0xfc),
+        _ if !locked && r.hovered() => Color32::from_rgb(0xf7, 0xf7, 0xf7),
+        _ => Color32::WHITE,
+    };
+    let c = |yes: bool| if yes { 7 } else { 0 };
+    let (top, bottom) = (c(v.ends.0), c(v.ends.1));
+    p.rect_filled(row, CornerRadius { nw: top, ne: top, sw: bottom, se: bottom }, bg);
+    if bottom == 0 {
+        p.hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0_f32, Color32::from_rgb(0xee, 0xee, 0xee)));
+    }
+
+    let box_ = Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), vec2(20.0, 20.0));
+    if !v.checkbox {
+        // Nothing to choose here.
+    } else if on {
+        p.rect_filled(box_, 4.0, if locked { Color32::from_rgb(0x9a, 0x9a, 0x9a) } else { BLUE });
+        let o = box_.min;
+        p.line(vec![o + vec2(5.0, 10.5), o + vec2(8.7, 14.0), o + vec2(15.0, 6.8)], Stroke::new(1.8_f32, Color32::WHITE));
+    } else {
+        let line = if locked { Color32::from_rgb(0xc4, 0xc4, 0xc4) } else { Color32::from_rgb(0x76, 0x76, 0x76) };
+        p.rect(box_, 4.0, Color32::WHITE, Stroke::new(1.0_f32, line), StrokeKind::Inside);
+    }
+    apps::icon(&p, v.icon, pos2(row.left() + 46.0, row.center().y - 12.0));
+
+    let (text, ink) = match status {
+        Status::Idle => (v.idle.to_string(), MUTED),
+        Status::Wait => ("Waiting".into(), MUTED),
+        Status::Load(Some(n)) => (format!("Downloading {n}%"), BLUE),
+        Status::Load(None) => ("Downloading…".into(), BLUE),
+        Status::Check => ("Checking signature".into(), BLUE),
+        Status::Ask(_) => ("Confirm publisher".into(), BLUE),
+        Status::Install => ("Installing…".into(), BLUE),
+        Status::Done => ("Done".into(), INK),
+        Status::Fail(short, _) => (short.to_string(), RED),
+    };
+    let font = if matches!(status, Status::Done | Status::Fail(..)) { semi(13.0) } else { FontId::proportional(13.0) };
+    // A long note gives way to the status.
+    let note = if text.is_empty() { v.note } else { v.note.split(',').next().unwrap_or_default().to_string() };
+    let x = row.left() + 82.0;
+    let right = row.right() - v.margin;
+    let left = p.text(pos2(right, row.center().y), Align2::RIGHT_CENTER, text, font, ink).left();
+    for (y, text, size, color) in [(-9.0, v.name.to_string(), 15.0, INK), (10.0, note, 12.0, MUTED)] {
+        let mut job = text::LayoutJob::simple_singleline(text, FontId::proportional(size), color);
+        job.wrap = text::TextWrapping::truncate_at_width(left - 10.0 - x);
+        let g = ui.fonts(|f| f.layout_job(job));
+        p.galley(pos2(x, row.center().y + y - g.size().y / 2.0), g, color);
+    }
+    let bar = match status {
+        Status::Load(n) => n.unwrap_or(0) as f32 / 100.0,
+        Status::Check | Status::Ask(_) | Status::Install => 1.0,
+        _ => 0.0,
+    };
+    if bar > 0.0 {
+        p.rect_filled(Rect::from_min_size(pos2(row.left(), row.bottom() - 3.0), vec2(row.width() * bar, 3.0)), 0.0, BLUE);
+    }
+    focus_ring(&p, &r, row.shrink(1.0));
+    if let Status::Fail(_, detail) = status {
+        r.on_hover_text(detail)
+    } else if !locked {
+        r.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        r
+    }
+}
+
+/// The big button at the bottom. Returns true if it was clicked.
+fn action(ui: &mut Ui, label: &str, on: bool) -> bool {
+    let (full, p) = (ui.max_rect(), ui.painter().clone());
+    let rect = Rect::from_min_size(pos2(full.left() + 16.0, full.bottom() - 62.0), vec2(full.width() - 32.0, 44.0));
+    let r = ui.interact(rect, Id::new("go"), if on { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, label));
+    let (fill, ink) = match (on, r.hovered()) {
+        (false, _) => (Color32::from_rgb(0xd6, 0xd6, 0xd6), Color32::from_rgb(0x5a, 0x5a, 0x5a)),
+        (true, true) => (Color32::from_rgb(0x1a, 0x6f, 0xc0), Color32::WHITE),
+        (true, false) => (BLUE, Color32::WHITE),
+    };
+    p.rect_filled(rect, 6.0, fill);
+    p.text(rect.center(), Align2::CENTER_CENTER, label, semi(15.0), ink);
+    focus_ring(&p, &r, rect.expand(2.0));
+    on && r.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 fn dialog(ctx: &Context, id: &str, content: impl FnOnce(&mut Ui)) {

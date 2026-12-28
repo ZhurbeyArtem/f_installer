@@ -3,7 +3,7 @@
 use crate::{apps::{App, Kind, Source, APPS}, custom::Custom, net, sign};
 use std::{ffi::OsStr, fs, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0},
     System::Threading::{GetExitCodeProcess, WaitForSingleObject},
     UI::{Shell::*, WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL}},
 };
@@ -86,7 +86,8 @@ pub fn run(jobs: &[(usize, Job)], execute: bool, report: impl Fn(usize, Status),
     }
 }
 
-type Fail = (&'static str, String);
+/// Short text for the row and details for the tooltip.
+pub type Fail = (&'static str, String);
 
 fn one(job: &Job, dir: &Path, execute: bool, report: impl Fn(Status), confirm: impl Fn(&str) -> bool) -> Result<(), Fail> {
     let (path, kind) = match &job.origin {
@@ -156,30 +157,62 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
 
+fn system() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("SystemRoot")?).join("System32"))
+}
+
+pub fn powershell() -> Option<PathBuf> {
+    Some(system()?.join("WindowsPowerShell\\v1.0\\powershell.exe"))
+}
+
 fn launch(kind: Kind, params: &str, path: &Path) -> Result<(), Fail> {
-    let fail = |e: String| ("Install failed", e);
-    let root = std::env::var_os("SystemRoot").ok_or_else(|| fail("Windows folder not found".into()))?;
-    let system = PathBuf::from(root).join("System32");
+    let fail = |e: &str| ("Install failed", e.to_string());
+    let no_windows = || fail("Windows folder not found");
     let (file, args) = match kind {
-        Kind::Msi => (system.join("msiexec.exe"), format!("/i \"{}\" {params}", path.display())),
+        Kind::Msi => (system().ok_or_else(no_windows)?.join("msiexec.exe"), format!("/i \"{}\" {params}", path.display())),
         Kind::Msix => {
             let p = path.display().to_string().replace('\'', "''");
-            (system.join("WindowsPowerShell\\v1.0\\powershell.exe"),
+            (powershell().ok_or_else(no_windows)?,
              format!("-NoProfile -NonInteractive -Command \"try {{ Add-AppxPackage -Path '{p}' -ErrorAction Stop }} catch {{ exit 1 }}\""))
         }
         Kind::Exe | Kind::Console => (path.to_path_buf(), params.to_string()),
     };
+    // A silent MSI does not ask for elevation. For an .exe, Windows asks when needed.
+    let process = spawn(&file, &args, kind == Kind::Msi, matches!(kind, Kind::Msix | Kind::Console))?;
+    exit_result(process.wait(30 * 60 * 1000).ok_or_else(|| fail("The installer did not finish within 30 minutes"))?)
+}
+
+pub struct Process(HANDLE);
+
+impl Process {
+    /// The exit code, or None if the process is still running after this many milliseconds.
+    pub fn wait(&self, ms: u32) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: the handle is valid until drop.
+        unsafe { (WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 && GetExitCodeProcess(self.0, &mut code) != 0).then_some(code) }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and is closed only here.
+        unsafe { CloseHandle(self.0); }
+    }
+}
+
+/// Starts a program, as administrator if `elevated`.
+pub fn spawn(file: &Path, args: &str, elevated: bool, hidden: bool) -> Result<Process, Fail> {
+    let fail = |e: String| ("Install failed", e);
     let (file, args, verb) = (wide(file), wide(args), wide("runas"));
-    // SAFETY: the strings outlive the call, and we close the process handle ourselves.
+    // SAFETY: the strings outlive the call, and Process closes the handle.
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-        // A silent MSI does not ask for elevation. For an .exe, Windows asks when needed.
-        info.lpVerb = if kind == Kind::Msi { verb.as_ptr() } else { std::ptr::null() };
+        info.lpVerb = if elevated { verb.as_ptr() } else { std::ptr::null() };
         info.lpFile = file.as_ptr();
         info.lpParameters = args.as_ptr();
-        info.nShow = if matches!(kind, Kind::Msix | Kind::Console) { SW_HIDE } else { SW_SHOWNORMAL };
+        info.nShow = if hidden { SW_HIDE } else { SW_SHOWNORMAL };
         if ShellExecuteExW(&mut info) == 0 {
             return Err(match GetLastError() {
                 ERROR_CANCELLED => ("Cancelled", "Windows permission was not given".into()),
@@ -189,14 +222,7 @@ fn launch(kind: Kind, params: &str, path: &Path) -> Result<(), Fail> {
         if info.hProcess.is_null() {
             return Err(fail("The installer did not start".into()));
         }
-        let waited = WaitForSingleObject(info.hProcess, 30 * 60 * 1000);
-        let mut code = 0u32;
-        let got = GetExitCodeProcess(info.hProcess, &mut code);
-        CloseHandle(info.hProcess);
-        if waited != WAIT_OBJECT_0 || got == 0 {
-            return Err(fail("The installer did not finish within 30 minutes".into()));
-        }
-        exit_result(code)
+        Ok(Process(info.hProcess))
     }
 }
 

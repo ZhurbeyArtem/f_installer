@@ -26,6 +26,22 @@ Get-FileHash .\f_installer.exe
 2. Click **Install** and allow the changes when Windows asks. It may ask several times.
 3. If something fails, hover over the error to see why, then click **Retry**.
 
+## Drivers
+
+Open the **Drivers** tab. The app detects your PC and asks Windows Update which drivers fit its hardware.
+
+1. Everything found is ticked, except firmware (such as a BIOS update). Untick what you do not want.
+2. Click **Install** and allow the changes once. Restart Windows if the app asks.
+
+- Drivers come only from Windows Update. They may be older than those on the manufacturer's website. For NVIDIA graphics cards, install NVIDIA App from the **Programs** tab.
+- **Not found** means that a device has no driver and Windows Update does not offer one. Look on the website of the PC maker.
+
+To see the list without installing anything:
+
+```powershell
+.\f_installer.exe --drivers | Out-String
+```
+
 ## Your own programs
 
 Click **+ Add program** and give a name, a direct `https://` link to an `.exe` or `.msi` (or a file on your computer) and, if you know them, silent install arguments.

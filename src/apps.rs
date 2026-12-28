@@ -90,7 +90,7 @@ pub fn icon(p: &Painter, id: &str, o: Pos2) {
             line(&[(6., 12.5), (10., 12.5)]);
             p.circle_filled(at(16., 12.5), 1.3, s.color);
         }
-        "nvidia" => {
+        "nvidia" | "chip" => {
             rect(7., 7., 10., 10., 0);
             for k in [10., 14.] {
                 line(&[(k, 3.), (k, 7.)]);
