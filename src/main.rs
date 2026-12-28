@@ -1,14 +1,18 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod custom;
+mod files;
 mod install;
 mod net;
 mod sign;
 
 use apps::APPS;
+use custom::Custom;
 use eframe::egui::*;
-use install::Status;
-use std::sync::{Arc, Mutex};
+use files::Pick;
+use install::{Job, Status};
+use std::{path::PathBuf, sync::{mpsc, Arc, Mutex}};
 
 const BG: Color32 = Color32::from_rgb(0xf3, 0xf3, 0xf3);
 const INK: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1b);
@@ -22,6 +26,10 @@ enum Phase { Pick, Run, End }
 
 struct Shared { status: Vec<Status>, running: bool }
 
+/// What the user has typed in the "Add a program" dialog.
+#[derive(Default)]
+struct Form { name: String, source: String, args: String, error: String }
+
 struct Window {
     shared: Arc<Mutex<Shared>>,
     phase: Phase,
@@ -29,6 +37,17 @@ struct Window {
     installed: Vec<bool>,
     /// The row the list has already scrolled to.
     active: Option<usize>,
+    /// Programs added by the user. Their rows follow the built-in ones.
+    custom: Vec<Custom>,
+    form: Option<Form>,
+    /// A file dialog that is open now.
+    picking: Option<(Pick, mpsc::Receiver<Option<PathBuf>>)>,
+    /// Sends the answer about a publisher to the install thread.
+    answer: Option<mpsc::Sender<bool>>,
+    /// A one-time message shown in place of the summary.
+    notice: String,
+    /// A new row to scroll to.
+    reveal: Option<usize>,
 }
 
 fn main() -> eframe::Result {
@@ -55,14 +74,15 @@ fn main() -> eframe::Result {
 fn check(ids: &[String]) -> i32 {
     let list: Vec<usize> = (0..APPS.len()).filter(|&i| ids.is_empty() || ids.iter().any(|a| a == APPS[i].id)).collect();
     let bad = std::cell::Cell::new(list.is_empty() as i32);
-    install::run(&list, false, |i, s| match s {
+    let jobs: Vec<(usize, Job)> = list.iter().map(|&i| (i, Job::from(&APPS[i]))).collect();
+    install::run(&jobs, false, |i, s| match s {
         Status::Done => println!("{}: OK", APPS[i].id),
         Status::Fail(short, detail) => {
             bad.set(1);
             println!("{}: {short}: {detail}", APPS[i].id);
         }
         _ => {}
-    });
+    }, |_, _| false);
     bad.get()
 }
 
@@ -70,24 +90,73 @@ impl Window {
     fn new(cc: &eframe::CreationContext) -> Self {
         cc.egui_ctx.set_theme(Theme::Light);
         fonts(&cc.egui_ctx);
-        #[allow(unused_mut)]
         let mut w = Window {
-            shared: Arc::new(Mutex::new(Shared { status: vec![Status::Idle; APPS.len()], running: false })),
+            shared: Arc::new(Mutex::new(Shared { status: Vec::new(), running: false })),
             phase: Phase::Pick,
-            picked: vec![false; APPS.len()],
-            installed: install::installed(),
+            picked: Vec::new(),
+            installed: Vec::new(),
             active: None,
+            custom: custom::store().map(|p| custom::load(&p)).unwrap_or_default(),
+            form: None,
+            picking: None,
+            answer: None,
+            notice: String::new(),
+            reveal: None,
         };
+        w.reset();
         #[cfg(feature = "demo")]
         w.demo();
         w
     }
 
+    /// Back to choosing, with nothing selected.
+    fn reset(&mut self) {
+        self.installed = install::installed(&self.custom);
+        self.picked = vec![false; self.installed.len()];
+        self.shared.lock().unwrap().status = vec![Status::Idle; self.installed.len()];
+        self.phase = Phase::Pick;
+    }
+
+    /// Fits the rows to the list of custom programs, keeping what is selected.
+    fn resize(&mut self) {
+        let n = APPS.len() + self.custom.len();
+        self.picked.resize(n, false);
+        self.shared.lock().unwrap().status = vec![Status::Idle; n];
+        self.installed = install::installed(&self.custom);
+    }
+
+    /// Replaces the list of custom programs, but only if it could be saved.
+    fn store(&mut self, list: Vec<Custom>) -> Result<(), String> {
+        custom::save(&custom::store().ok_or("User folder not found.")?, &list)?;
+        self.custom = list;
+        Ok(())
+    }
+
     #[cfg(feature = "demo")]
     fn demo(&mut self) {
         let Some(stage) = std::env::args().skip_while(|a| a != "--demo").nth(1) else { return };
+        self.custom.clear();
+        self.resize();
         self.installed = APPS.iter().map(|a| a.id == "chrome").collect();
         if stage == "empty" { return; }
+        if matches!(stage.as_str(), "add" | "custom" | "ask") {
+            self.custom = vec![
+                Custom::new("Notepad++", "https://github.com/notepad-plus-plus/npp.exe", "/S").unwrap(),
+                Custom::new("A program with a very long name that cannot fit in its row", "C:\\Files\\setup.msi", "").unwrap(),
+            ];
+            self.resize();
+            self.reveal = Some(APPS.len() + 1);
+            self.picked[APPS.len()] = true;
+            if stage == "add" {
+                self.form = Some(Form { name: "7-Zip".into(), source: "http://7-zip.org/a.exe".into(), error: "Only secure https:// links are allowed.".into(), ..Default::default() });
+            } else if stage == "ask" {
+                self.phase = Phase::Run;
+                let mut s = self.shared.lock().unwrap();
+                s.running = true;
+                s.status[APPS.len()] = Status::Ask("Notepad++".into());
+            }
+            return;
+        }
         let mut s = self.shared.lock().unwrap();
         for (i, a) in APPS.iter().enumerate() {
             let v = match (a.id, stage.as_str()) {
@@ -117,11 +186,22 @@ impl Window {
             s.running = true;
         }
         self.phase = Phase::Run;
+        self.notice.clear();
+        let jobs: Vec<(usize, Job)> = ids.iter().map(|&i| (i, match APPS.get(i) {
+            Some(a) => a.into(),
+            None => (&self.custom[i - APPS.len()]).into(),
+        })).collect();
+        let (tx, rx) = mpsc::channel();
+        self.answer = Some(tx);
         let (shared, ctx) = (self.shared.clone(), ctx.clone());
         std::thread::spawn(move || {
-            install::run(&ids, true, |i, st| {
+            let show = |i: usize, st| {
                 shared.lock().unwrap().status[i] = st;
                 ctx.request_repaint();
+            };
+            install::run(&jobs, true, show, |i, who| {
+                show(i, Status::Ask(who.into()));
+                rx.recv().unwrap_or(false)
             });
             shared.lock().unwrap().running = false;
             ctx.request_repaint();
@@ -134,6 +214,9 @@ impl eframe::App for Window {
         let (status, running) = { let s = self.shared.lock().unwrap(); (s.status.clone(), s.running) };
         if self.phase == Phase::Run && !running { self.phase = Phase::End; }
         CentralPanel::default().frame(Frame::NONE.fill(BG)).show(ctx, |ui| self.draw(ui, &status));
+        self.picked_file();
+        self.add_dialog(ctx);
+        self.ask_dialog(ctx, &status);
     }
 }
 
@@ -147,9 +230,11 @@ impl Window {
         p.rect(list, 8.0, Color32::WHITE, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
         // Rows are sized so that the last visible one is cut in half, showing that the list scrolls.
         let h = (list.height() - 2.0) / 9.5;
-        let active = status.iter().position(|s| matches!(s, Status::Load(_) | Status::Check | Status::Install));
+        let active = status.iter().position(|s| matches!(s, Status::Load(_) | Status::Check | Status::Ask(_) | Status::Install));
         let follow = active != self.active && active.is_some();
         self.active = active;
+        let reveal = self.reveal.take();
+        let mut remove = None;
         ui.allocate_new_ui(UiBuilder::new().max_rect(list.shrink(1.0)), |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.visuals_mut().clip_rect_margin = 0.0;
@@ -157,17 +242,29 @@ impl Window {
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for (i, state) in status.iter().enumerate() {
                     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-                    self.row(ui, i, row, state);
-                    if follow && active == Some(i) { ui.scroll_to_rect(row, Some(Align::Center)); }
+                    if self.row(ui, i, row, state) { remove = Some(i - APPS.len()); }
+                    if (follow && active == Some(i)) || reveal == Some(i) { ui.scroll_to_rect(row, Some(Align::Center)); }
                 }
             });
         });
 
-        let picked: Vec<usize> = (0..APPS.len()).filter(|&i| self.picked[i]).collect();
+        if let Some(k) = remove {
+            let mut list = self.custom.clone();
+            list.remove(k);
+            match self.store(list) {
+                Ok(()) => { self.picked.remove(APPS.len() + k); self.resize(); }
+                Err(e) => self.notice = e,
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        let picked: Vec<usize> = (0..self.picked.len()).filter(|&i| self.picked[i]).collect();
         let failed: Vec<usize> = picked.iter().copied().filter(|&i| matches!(status[i], Status::Fail(..))).collect();
         let (n, ok) = (picked.len(), picked.iter().filter(|&&i| status[i] == Status::Done).count());
         let retry = self.phase == Phase::End && !failed.is_empty();
         let summary = match self.phase {
+            Phase::Pick if !self.notice.is_empty() => self.notice.clone(),
             Phase::Pick if n == 0 => "Nothing selected".into(),
             Phase::Pick => format!("Selected: {n}"),
             Phase::Run => format!("Installed: {ok} of {n}"),
@@ -175,6 +272,16 @@ impl Window {
             Phase::End => format!("All installed: {ok} of {n}"),
         };
         p.text(pos2(full.left() + 20.0, list.bottom() + 24.0), Align2::LEFT_CENTER, summary, FontId::proportional(14.0), if retry { RED } else { INK });
+
+        if self.phase == Phase::Pick {
+            let rect = Rect::from_min_max(pos2(full.right() - 146.0, list.bottom() + 8.0), pos2(full.right() - 16.0, list.bottom() + 40.0));
+            let r = ui.put(rect, Button::new(RichText::new("+ Add program").size(14.0).color(BLUE)).fill(Color32::WHITE)
+                .stroke(Stroke::new(1.0_f32, LINE)).corner_radius(6.0).min_size(rect.size()));
+            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.notice.clear();
+                self.form = Some(Form::default());
+            }
+        }
 
         let label = match self.phase {
             Phase::Pick => "Install",
@@ -198,23 +305,27 @@ impl Window {
             match self.phase {
                 Phase::Pick => self.start(picked, ui.ctx()),
                 _ if retry => self.start(failed, ui.ctx()),
-                _ => {
-                    self.shared.lock().unwrap().status.fill(Status::Idle);
-                    self.picked.fill(false);
-                    self.installed = install::installed();
-                    self.phase = Phase::Pick;
-                }
+                _ => self.reset(),
             }
         }
     }
 
-    fn row(&mut self, ui: &mut Ui, i: usize, row: Rect, status: &Status) {
-        let app = &APPS[i];
+    /// Draws a row. Returns true if the user wants to remove this program.
+    fn row(&mut self, ui: &mut Ui, i: usize, row: Rect, status: &Status) -> bool {
+        let own = i.checked_sub(APPS.len()).map(|k| &self.custom[k]);
+        let (id, key, name, note) = match own {
+            Some(c) => ("custom", Id::new(("custom", &c.source)), c.name.clone(), c.note()),
+            None => (APPS[i].id, Id::new(APPS[i].id), APPS[i].name.to_string(), APPS[i].note.to_string()),
+        };
+        let removable = own.is_some() && self.phase == Phase::Pick;
         let locked = self.phase != Phase::Pick || self.installed[i];
-        let r = ui.interact(row, Id::new(app.id), if locked { Sense::hover() } else { Sense::click() });
-        if r.clicked() { self.picked[i] = !self.picked[i]; }
+        let r = ui.interact(row, key, if locked { Sense::hover() } else { Sense::click() });
+        if r.clicked() {
+            self.picked[i] = !self.picked[i];
+            self.notice.clear();
+        }
         let on = self.picked[i];
-        r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !locked, on, app.name));
+        r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, !locked, on, &name));
 
         let p = ui.painter().clone();
         let bg = match status {
@@ -224,7 +335,7 @@ impl Window {
             _ => Color32::WHITE,
         };
         let c = |yes: bool| if yes { 7 } else { 0 };
-        let (top, bottom) = (c(i == 0), c(i + 1 == APPS.len()));
+        let (top, bottom) = (c(i == 0), c(i + 1 == self.picked.len()));
         p.rect_filled(row, CornerRadius { nw: top, ne: top, sw: bottom, se: bottom }, bg);
         if bottom == 0 {
             p.hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0_f32, Color32::from_rgb(0xee, 0xee, 0xee)));
@@ -239,7 +350,7 @@ impl Window {
             let line = if locked { Color32::from_rgb(0xc4, 0xc4, 0xc4) } else { Color32::from_rgb(0x76, 0x76, 0x76) };
             p.rect(box_, 4.0, Color32::WHITE, Stroke::new(1.0_f32, line), StrokeKind::Inside);
         }
-        apps::icon(&p, app.id, pos2(row.left() + 46.0, row.center().y - 12.0));
+        apps::icon(&p, id, pos2(row.left() + 46.0, row.center().y - 12.0));
 
         let (text, ink) = match status {
             Status::Idle if self.installed[i] => ("Already installed".to_string(), MUTED),
@@ -248,21 +359,26 @@ impl Window {
             Status::Load(Some(n)) => (format!("Downloading {n}%"), BLUE),
             Status::Load(None) => ("Downloading…".into(), BLUE),
             Status::Check => ("Checking signature".into(), BLUE),
+            Status::Ask(_) => ("Confirm publisher".into(), BLUE),
             Status::Install => ("Installing…".into(), BLUE),
             Status::Done => ("Done".into(), INK),
             Status::Fail(short, _) => (short.to_string(), RED),
         };
         let font = if matches!(status, Status::Done | Status::Fail(..)) { semi(13.0) } else { FontId::proportional(13.0) };
         // A long note gives way to the status.
-        let note = if text.is_empty() { app.note } else { app.note.split(',').next().unwrap_or(app.note) };
+        let note = if text.is_empty() { note } else { note.split(',').next().unwrap_or_default().to_string() };
         let x = row.left() + 82.0;
-        p.text(pos2(x, row.center().y - 9.0), Align2::LEFT_CENTER, app.name, FontId::proportional(15.0), INK);
-        p.text(pos2(x, row.center().y + 10.0), Align2::LEFT_CENTER, note, FontId::proportional(12.0), MUTED);
-        p.text(pos2(row.right() - 14.0, row.center().y), Align2::RIGHT_CENTER, text, font, ink);
-
+        let right = row.right() - if removable { 44.0 } else { 14.0 };
+        let left = p.text(pos2(right, row.center().y), Align2::RIGHT_CENTER, text, font, ink).left();
+        for (y, text, size, color) in [(-9.0, name.clone(), 15.0, INK), (10.0, note, 12.0, MUTED)] {
+            let mut job = text::LayoutJob::simple_singleline(text, FontId::proportional(size), color);
+            job.wrap = text::TextWrapping::truncate_at_width(left - 10.0 - x);
+            let g = ui.fonts(|f| f.layout_job(job));
+            p.galley(pos2(x, row.center().y + y - g.size().y / 2.0), g, color);
+        }
         let bar = match status {
             Status::Load(n) => n.unwrap_or(0) as f32 / 100.0,
-            Status::Check | Status::Install => 1.0,
+            Status::Check | Status::Ask(_) | Status::Install => 1.0,
             _ => 0.0,
         };
         if bar > 0.0 {
@@ -274,7 +390,179 @@ impl Window {
         } else if !locked {
             r.on_hover_cursor(CursorIcon::PointingHand);
         }
+
+        if !removable { return false; }
+        let cross = Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(28.0, 28.0));
+        let r = ui.interact(cross, key.with("remove"), Sense::click());
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Remove {name}")));
+        if r.hovered() { p.rect_filled(cross, 4.0, Color32::from_rgb(0xe8, 0xe8, 0xe8)); }
+        let (c, d, s) = (cross.center(), 4.5, Stroke::new(1.4_f32, if r.hovered() { RED } else { MUTED }));
+        p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], s);
+        p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], s);
+        focus_ring(&p, &r, cross);
+        r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Remove from the list").clicked()
     }
+
+    fn pick(&mut self, what: Pick, ctx: &Context) {
+        let ctx = ctx.clone();
+        self.picking = Some((what, files::pick(what, move || ctx.request_repaint())));
+    }
+
+    /// Handles the answer of a file dialog, if there is one.
+    fn picked_file(&mut self) {
+        let Some((what, rx)) = &self.picking else { return };
+        let (what, path) = match rx.try_recv() {
+            Ok(p) => (*what, p),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => (*what, None),
+        };
+        self.picking = None;
+        let Some(path) = path else { return };
+        let result = match what {
+            Pick::Installer => {
+                if let Some(f) = &mut self.form {
+                    if f.name.trim().is_empty() {
+                        f.name = path.file_stem().unwrap_or_default().to_string_lossy().chars().take(60).collect();
+                    }
+                    f.source = path.display().to_string();
+                    f.error.clear();
+                }
+                return;
+            }
+            Pick::Export => custom::export(&path, &self.custom).map(|n| format!("Exported links: {n}")),
+            Pick::Import => {
+                let mut list = self.custom.clone();
+                custom::import(&path, &mut list).and_then(|(added, skipped)| {
+                    self.store(list)?;
+                    self.resize();
+                    if added > 0 { self.reveal = Some(self.picked.len() - 1); }
+                    Ok(if skipped > 0 { format!("Added: {added}, skipped: {skipped}") } else { format!("Added: {added}") })
+                })
+            }
+        };
+        match result {
+            Ok(text) => { self.notice = text; self.form = None; }
+            Err(e) => if let Some(f) = &mut self.form { f.error = e },
+        }
+    }
+
+    fn add_dialog(&mut self, ctx: &Context) {
+        let Some(mut form) = self.form.take() else { return };
+        let idle = self.picking.is_none();
+        let can_export = self.custom.iter().any(Custom::is_link);
+        let (mut open, mut add, mut pick) = (true, false, None);
+        dialog(ctx, "add", |ui| {
+            ui.label(RichText::new("Add a program").font(semi(20.0)));
+            ui.add_space(8.0);
+            field(ui, "Name", "Shown in the list", &mut form.name);
+            field(ui, "Link or file", "https://… or a path to .exe or .msi", &mut form.source);
+            if ui.add_enabled(idle, Link::new(RichText::new("Choose a file…").size(14.0).color(BLUE))).clicked() { pick = Some(Pick::Installer); }
+            ui.add_space(6.0);
+            field(ui, "Silent arguments (optional)", "For example /S", &mut form.args);
+            ui.label(RichText::new("Leave empty to see the installer's own window.").size(13.0).color(MUTED));
+            if !form.error.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&form.error).size(14.0).color(RED));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                add = button(ui, "Add", true, idle);
+                if button(ui, "Cancel", false, idle) { open = false; }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(idle, Link::new(RichText::new("Import list…").size(14.0).color(BLUE))).clicked() { pick = Some(Pick::Import); }
+                ui.add_space(12.0);
+                if ui.add_enabled(idle && can_export, Link::new(RichText::new("Export list…").size(14.0).color(BLUE))).clicked() { pick = Some(Pick::Export); }
+            });
+        });
+        if idle && ctx.input(|i| i.key_pressed(Key::Escape)) { open = false; }
+        if let Some(what) = pick { self.pick(what, ctx); }
+        if add {
+            let result = Custom::new(&form.name, &form.source, &form.args).and_then(|c| {
+                if self.custom.iter().any(|x| x.source == c.source) { return Err("This program is already in the list.".into()); }
+                let mut list = self.custom.clone();
+                list.push(c);
+                self.store(list)
+            });
+            match result {
+                Ok(()) => {
+                    self.resize();
+                    let last = self.picked.len() - 1;
+                    self.picked[last] = !self.installed[last];
+                    self.reveal = Some(last);
+                    open = false;
+                }
+                Err(e) => form.error = e,
+            }
+        }
+        if open { self.form = Some(form); } else { ctx.request_repaint(); }
+    }
+
+    /// Asks about a publisher seen for the first time.
+    fn ask_dialog(&mut self, ctx: &Context, status: &[Status]) {
+        let Some((i, who)) = status.iter().enumerate().find_map(|(i, s)| match s { Status::Ask(w) => Some((i, w)), _ => None }) else { return };
+        let Some(c) = i.checked_sub(APPS.len()).and_then(|k| self.custom.get(k)) else { return };
+        let mut answer = None;
+        dialog(ctx, "ask", |ui| {
+            ui.label(RichText::new("Do you trust this publisher?").font(semi(20.0)));
+            ui.add_space(8.0);
+            let args = if c.args.is_empty() { "none" } else { &c.args };
+            for (label, value) in [("Program", c.name.as_str()), ("Signed by", who), ("From", &c.source), ("Arguments", args)] {
+                ui.label(RichText::new(label).size(13.0).color(MUTED));
+                ui.add(Label::new(RichText::new(value).size(15.0)).wrap());
+                ui.add_space(4.0);
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("The signature is valid, but it does not prove that the program is safe. Continue only if you know this publisher.").size(14.0));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if button(ui, "Install", true, true) { answer = Some(true); }
+                if button(ui, "Cancel", false, true) { answer = Some(false); }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) { answer = Some(false); }
+        let Some(yes) = answer else { return };
+        if yes {
+            let mut list = self.custom.clone();
+            list[i - APPS.len()].publisher = Some(who.clone());
+            // If this cannot be saved, the only effect is the same question next time.
+            let _ = self.store(list);
+        }
+        // Set here so that the dialog does not come back before the install thread reports.
+        self.shared.lock().unwrap().status[i] = Status::Check;
+        if let Some(tx) = &self.answer { let _ = tx.send(yes); }
+        ctx.request_repaint();
+    }
+}
+
+fn dialog(ctx: &Context, id: &str, content: impl FnOnce(&mut Ui)) {
+    let frame = Frame::new().fill(Color32::WHITE).corner_radius(8.0).inner_margin(20.0).stroke(Stroke::new(1.0_f32, LINE));
+    Modal::new(Id::new(id)).frame(frame).show(ctx, |ui| {
+        ui.set_width(372.0);
+        ui.visuals_mut().override_text_color = Some(INK);
+        ui.visuals_mut().hyperlink_color = BLUE;
+        content(ui);
+    });
+}
+
+fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String) {
+    let l = ui.label(RichText::new(label).size(14.0));
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.extreme_bg_color = Color32::WHITE;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x8a, 0x8a, 0x8a));
+        v.selection.stroke = Stroke::new(2.0_f32, BLUE);
+        ui.add(TextEdit::singleline(value).hint_text(RichText::new(hint).color(MUTED)).font(FontId::proportional(15.0))
+            .margin(Margin::symmetric(8, 7)).desired_width(f32::INFINITY)).labelled_by(l.id);
+    });
+    ui.add_space(6.0);
+}
+
+fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> bool {
+    let (fill, ink) = if primary { (BLUE, Color32::WHITE) } else { (Color32::from_rgb(0xec, 0xec, 0xec), INK) };
+    ui.add_enabled(enabled, Button::new(RichText::new(label).font(semi(14.0)).color(ink)).fill(fill).corner_radius(6.0).min_size(vec2(96.0, 36.0))).clicked()
 }
 
 fn focus_ring(p: &Painter, r: &Response, rect: Rect) {

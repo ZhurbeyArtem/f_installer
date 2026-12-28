@@ -1,6 +1,6 @@
 //! The queue: download, check the signature, install, clean up.
 
-use crate::{apps::{App, Kind, APPS}, net, sign};
+use crate::{apps::{App, Kind, Source, APPS}, custom::Custom, net, sign};
 use std::{ffi::OsStr, fs, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0},
@@ -14,10 +14,40 @@ pub enum Status {
     Wait,
     Load(Option<u8>),
     Check,
+    /// Waiting for the user to confirm this publisher.
+    Ask(String),
     Install,
     Done,
     /// Short text for the row and details for the tooltip.
     Fail(&'static str, String),
+}
+
+/// Where an installer comes from.
+pub enum Origin {
+    Known(Source, Kind),
+    Link(String),
+    File(PathBuf),
+}
+
+/// One installer to run, built in or added by the user.
+pub struct Job {
+    pub origin: Origin,
+    pub args: String,
+    /// None: ask the user who may have signed it.
+    pub publisher: Option<String>,
+}
+
+impl From<&App> for Job {
+    fn from(a: &App) -> Self {
+        Job { origin: Origin::Known(a.source, a.kind), args: a.args.into(), publisher: Some(a.publisher.into()) }
+    }
+}
+
+impl From<&Custom> for Job {
+    fn from(c: &Custom) -> Self {
+        let origin = if c.is_link() { Origin::Link(c.source.clone()) } else { Origin::File(c.source.clone().into()) };
+        Job { origin, args: c.args.clone(), publisher: c.publisher.clone() }
+    }
 }
 
 const PREFIX: &str = "f_installer-";
@@ -40,69 +70,104 @@ pub fn clean_stale() {
 }
 
 /// Handles the chosen programs one by one. One failure does not stop the rest.
-pub fn run(ids: &[usize], execute: bool, report: impl Fn(usize, Status)) {
+/// `confirm` shows the user a publisher seen for the first time and waits for the answer.
+pub fn run(jobs: &[(usize, Job)], execute: bool, report: impl Fn(usize, Status), confirm: impl Fn(usize, &str) -> bool) {
     let dir = temp_dir();
-    for &i in ids {
-        let status = match one(&APPS[i], &dir, execute, |s| report(i, s)) {
+    for (i, job) in jobs {
+        let i = *i;
+        let result = one(job, &dir, execute, |s| report(i, s), |who| confirm(i, who));
+        // Holds only what we downloaded, never a file the user pointed to.
+        let _ = fs::remove_dir_all(&dir);
+        let status = match result {
             Ok(()) => Status::Done,
             Err((short, detail)) => Status::Fail(short, detail),
         };
         report(i, status);
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 type Fail = (&'static str, String);
 
-fn one(app: &App, dir: &Path, execute: bool, report: impl Fn(Status)) -> Result<(), Fail> {
-    let load = |e: String| ("Download failed", e);
-    report(Status::Load(None));
-    fs::create_dir_all(dir).map_err(|e| load(e.to_string()))?;
-    let agent = net::agent().map_err(load)?;
-    let path = dir.join(format!("{}.{}", app.id, match app.kind { Kind::Msi => "msi", Kind::Msix => "msix", _ => "exe" }));
-    // A dropped connection should not fail the install: try up to three times.
-    let fetch = || net::resolve(&agent, app.source)
-        .and_then(|url| net::download(&agent, &url, &path, |p| report(Status::Load(p))));
-    let fetched = fetch().or_else(|_| {
-        std::thread::sleep(Duration::from_secs(2));
-        fetch()
-    }).or_else(|_| {
-        std::thread::sleep(Duration::from_secs(5));
-        fetch()
-    });
-    let result = fetched.map_err(load).and_then(|()| {
-        report(Status::Check);
-        // The file stays locked against changes until the installer finishes.
-        let _lock = sign::verify(&path, app.publisher).map_err(|e| ("Signature rejected", e))?;
-        if execute {
-            report(Status::Install);
-            launch(app, &path)?;
-            if app.kind == Kind::Console {
-                add_to_path().map_err(|e| ("Install failed", format!("Installed, but PATH was not updated: {e}")))?;
-            }
+fn one(job: &Job, dir: &Path, execute: bool, report: impl Fn(Status), confirm: impl Fn(&str) -> bool) -> Result<(), Fail> {
+    let (path, kind) = match &job.origin {
+        Origin::Known(source, kind) => {
+            let path = dir.join(match kind { Kind::Msi => "setup.msi", Kind::Msix => "setup.msix", _ => "setup.exe" });
+            fetch(dir, &path, &report, |agent| net::resolve(agent, *source))?;
+            (path, *kind)
         }
-        Ok(())
-    });
-    let _ = fs::remove_file(&path);
-    result
+        Origin::Link(url) => {
+            let raw = dir.join("setup.tmp");
+            fetch(dir, &raw, &report, |_| Ok(url.clone()))?;
+            let kind = sniff(&raw)?;
+            let path = dir.join(if kind == Kind::Msi { "setup.msi" } else { "setup.exe" });
+            fs::rename(&raw, &path).map_err(|e| ("Download failed", e.to_string()))?;
+            (path, kind)
+        }
+        Origin::File(path) => (path.clone(), sniff(path)?),
+    };
+    report(Status::Check);
+    // The file stays locked against changes until the installer finishes.
+    let (_lock, signer) = sign::verify(&path).map_err(|e| ("Signature rejected", e))?;
+    match &job.publisher {
+        Some(p) if *p != signer => return Err(("Signature rejected", format!("Different publisher: {signer}, expected {p}"))),
+        None if !confirm(&signer) => return Err(("Cancelled", "You did not confirm the publisher".into())),
+        _ => {}
+    }
+    if execute {
+        report(Status::Install);
+        launch(kind, &job.args, &path)?;
+        if kind == Kind::Console {
+            add_to_path().map_err(|e| ("Install failed", format!("Installed, but PATH was not updated: {e}")))?;
+        }
+    }
+    Ok(())
 }
 
+/// A dropped connection should not fail the install: tries up to three times.
+fn fetch(dir: &Path, path: &Path, report: &impl Fn(Status), link: impl Fn(&ureq::Agent) -> Result<String, String>) -> Result<(), Fail> {
+    let fail = |e: String| ("Download failed", e);
+    report(Status::Load(None));
+    fs::create_dir_all(dir).map_err(|e| fail(e.to_string()))?;
+    let agent = net::agent().map_err(fail)?;
+    let get = || link(&agent).and_then(|url| net::download(&agent, &url, path, |p| report(Status::Load(p))));
+    get().or_else(|_| {
+        std::thread::sleep(Duration::from_secs(2));
+        get()
+    }).or_else(|_| {
+        std::thread::sleep(Duration::from_secs(5));
+        get()
+    }).map_err(fail)
+}
+
+/// Tells an .exe from an .msi by content, because a link need not end in a file name.
+fn sniff(path: &Path) -> Result<Kind, Fail> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    fs::File::open(path).and_then(|f| f.take(8).read_to_end(&mut head)).map_err(|e| ("File not found", e.to_string()))?;
+    if head.starts_with(b"MZ") {
+        Ok(Kind::Exe)
+    } else if head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+        Ok(Kind::Msi)
+    } else {
+        Err(("Not an installer", "This is not an .exe or .msi file. The link must lead to the file itself, not to a download page.".into()))
+    }
+}
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn launch(app: &App, path: &Path) -> Result<(), Fail> {
+fn launch(kind: Kind, params: &str, path: &Path) -> Result<(), Fail> {
     let fail = |e: String| ("Install failed", e);
     let root = std::env::var_os("SystemRoot").ok_or_else(|| fail("Windows folder not found".into()))?;
     let system = PathBuf::from(root).join("System32");
-    let (file, args) = match app.kind {
-        Kind::Msi => (system.join("msiexec.exe"), format!("/i \"{}\" {}", path.display(), app.args)),
+    let (file, args) = match kind {
+        Kind::Msi => (system.join("msiexec.exe"), format!("/i \"{}\" {params}", path.display())),
         Kind::Msix => {
             let p = path.display().to_string().replace('\'', "''");
             (system.join("WindowsPowerShell\\v1.0\\powershell.exe"),
              format!("-NoProfile -NonInteractive -Command \"try {{ Add-AppxPackage -Path '{p}' -ErrorAction Stop }} catch {{ exit 1 }}\""))
         }
-        Kind::Exe | Kind::Console => (path.to_path_buf(), app.args.to_string()),
+        Kind::Exe | Kind::Console => (path.to_path_buf(), params.to_string()),
     };
     let (file, args, verb) = (wide(file), wide(args), wide("runas"));
     // SAFETY: the strings outlive the call, and we close the process handle ourselves.
@@ -111,10 +176,10 @@ fn launch(app: &App, path: &Path) -> Result<(), Fail> {
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
         // A silent MSI does not ask for elevation. For an .exe, Windows asks when needed.
-        info.lpVerb = if app.kind == Kind::Msi { verb.as_ptr() } else { std::ptr::null() };
+        info.lpVerb = if kind == Kind::Msi { verb.as_ptr() } else { std::ptr::null() };
         info.lpFile = file.as_ptr();
         info.lpParameters = args.as_ptr();
-        info.nShow = if matches!(app.kind, Kind::Msix | Kind::Console) { SW_HIDE } else { SW_SHOWNORMAL };
+        info.nShow = if matches!(kind, Kind::Msix | Kind::Console) { SW_HIDE } else { SW_SHOWNORMAL };
         if ShellExecuteExW(&mut info) == 0 {
             return Err(match GetLastError() {
                 ERROR_CANCELLED => ("Cancelled", "Windows permission was not given".into()),
@@ -182,8 +247,8 @@ fn joined_path(old: &str, dir: &str) -> Option<String> {
     Some(if old.is_empty() { dir.into() } else { format!("{old};{dir}") })
 }
 
-/// Whether each program is already installed.
-pub fn installed() -> Vec<bool> {
+/// Whether each program is already installed: first the built-in ones, then the user's own.
+pub fn installed(custom: &[Custom]) -> Vec<bool> {
     use winreg::{enums::*, RegKey};
     const KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
     let mut names = Vec::new();
@@ -204,7 +269,7 @@ pub fn installed() -> Vec<bool> {
         "claude" if msix => true,
         "claude-code" if code => true,
         _ => names.iter().any(|n| matches(a.display, n)),
-    }).collect()
+    }).chain(custom.iter().map(|c| names.contains(&c.name))).collect()
 }
 
 /// "Name*" matches by prefix, anything else must match exactly.
@@ -237,10 +302,9 @@ mod tests {
     #[test]
     fn launch_waits_and_reads_exit_code() {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe");
-        let app = |args| App { args, kind: Kind::Console, ..APPS[0] };
-        assert!(launch(&app("/c exit 3010"), &cmd).is_ok());
-        assert!(launch(&app("/c exit 5"), &cmd).unwrap_err().1.contains("code 5"));
-        assert!(launch(&app(""), Path::new("C:\\no-such-file.exe")).is_err());
+        assert!(launch(Kind::Console, "/c exit 3010", &cmd).is_ok());
+        assert!(launch(Kind::Console, "/c exit 5", &cmd).unwrap_err().1.contains("code 5"));
+        assert!(launch(Kind::Console, "", Path::new("C:\\no-such-file.exe")).is_err());
     }
 
     #[test]
@@ -253,8 +317,28 @@ mod tests {
     fn unsigned_file_is_rejected() {
         let p = std::env::temp_dir().join(format!("unsigned-{}.exe", std::process::id()));
         fs::write(&p, b"MZ not signed").unwrap();
-        let r = sign::verify(&p, "Mozilla Corporation");
+        let job = Job { origin: Origin::File(p.clone()), args: String::new(), publisher: None };
+        let r = one(&job, &temp_dir(), true, |_| {}, |_| panic!("must not ask about an unsigned file"));
+        fs::write(&p, b"<html>").unwrap();
+        let page = one(&job, &temp_dir(), true, |_| {}, |_| true);
+        assert!(p.exists(), "the user's own file must stay");
         fs::remove_file(&p).unwrap();
-        assert!(r.is_err());
+        assert_eq!(r.unwrap_err().0, "Signature rejected");
+        assert_eq!(page.unwrap_err().0, "Not an installer");
+    }
+
+    /// rustup's own cargo.exe may be unsigned, so this uses a signed program that every Windows with Edge has.
+    #[test]
+    fn publisher_is_asked_once_and_then_pinned() {
+        let Some(edge) = ["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(std::env::var_os)
+            .map(|d| PathBuf::from(d).join("Microsoft\\Edge\\Application\\msedge.exe")).find(|p| p.is_file()) else { return };
+        let job = |publisher: Option<&str>| Job { origin: Origin::File(edge.clone()), args: String::new(), publisher: publisher.map(Into::into) };
+        let asked = std::cell::RefCell::new(String::new());
+        // execute is false: the program is only checked, never started.
+        let r = one(&job(None), &temp_dir(), false, |_| {}, |who| { *asked.borrow_mut() = who.into(); false });
+        assert_eq!(r.unwrap_err().0, "Cancelled");
+        assert_eq!(*asked.borrow(), "Microsoft Corporation");
+        assert!(one(&job(Some("Microsoft Corporation")), &temp_dir(), false, |_| {}, |_| panic!("already confirmed")).is_ok());
+        assert_eq!(one(&job(Some("Someone Else")), &temp_dir(), false, |_| {}, |_| true).unwrap_err().0, "Signature rejected");
     }
 }

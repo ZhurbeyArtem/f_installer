@@ -4,15 +4,12 @@ use std::{fs::File, os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHa
 use windows_sys::Win32::Security::{Cryptography::*, WinTrust::*};
 
 /// Opens the file so that nobody can change or swap it until it is closed,
-/// and checks the signature. Keep the returned File while the installer runs.
-pub fn verify(path: &Path, publisher: &str) -> Result<File, String> {
+/// checks the signature and returns who signed it. Keep the File while the installer runs.
+pub fn verify(path: &Path) -> Result<(File, String), String> {
     const SHARE_READ: u32 = 1;
     let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(path).map_err(|e| e.to_string())?;
     let signer = signer(path, &file)?;
-    if signer != publisher {
-        return Err(format!("Different publisher: {signer}, expected {publisher}"));
-    }
-    Ok(file)
+    Ok((file, signer))
 }
 
 fn signer(path: &Path, file: &File) -> Result<String, String> {
